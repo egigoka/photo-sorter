@@ -351,6 +351,17 @@
         }
       }
     },
+    "Blurry, dark or hard to make out" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Размытые, тёмные или неразборчивые"
+          }
+        }
+      }
+    },
     "Camera data, or the model sees a photo" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -585,6 +596,17 @@
         }
       }
     },
+    "Favorite" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В избранное"
+          }
+        }
+      }
+    },
     "Find everything that is not a photo." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -713,6 +735,17 @@
         }
       }
     },
+    "Loading from iCloud" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка из iCloud"
+          }
+        }
+      }
+    },
     "Mark to delete" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -764,6 +797,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Прочее, не фото"
+          }
+        }
+      }
+    },
+    "More" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ещё"
           }
         }
       }
@@ -1016,6 +1060,17 @@
         }
       }
     },
+    "Photographs that may still matter to you. Look through a pile before you delete from it." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Фотографии, которые могут быть вам нужны. Просмотрите стопку, прежде чем удалять из неё."
+          }
+        }
+      }
+    },
     "Photographs with no camera data" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1063,6 +1118,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Чеки, страницы, бланки, билеты"
+          }
+        }
+      }
+    },
+    "Reset viewed photos" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сбросить просмотренные"
           }
         }
       }
@@ -1316,17 +1382,6 @@
         }
       }
     },
-    "The model saw a photograph, but it carries no camera data. Some may be your own." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Модель увидела фотографию, но в файле нет данных камеры. Среди них могут быть ваши снимки."
-          }
-        }
-      }
-    },
     "The model saw no real photo in these. Look through a pile before you delete it." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1349,6 +1404,17 @@
         }
       }
     },
+    "The photo could not be changed: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось изменить фото: %@"
+          }
+        }
+      }
+    },
     "The photo could not be shared: %@" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1356,6 +1422,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не удалось поделиться фото: %@"
+          }
+        }
+      }
+    },
+    "The viewed marks are reset" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отметки о просмотре сброшены"
           }
         }
       }
@@ -1371,6 +1448,17 @@
         }
       }
     },
+    "Unclear photos" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нечёткие фото"
+          }
+        }
+      }
+    },
     "Undo" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1378,6 +1466,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Отменить"
+          }
+        }
+      }
+    },
+    "Unfavorite" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Убрать из избранного"
           }
         }
       }
@@ -1418,6 +1517,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Больше не исключено: %lld фото"
+          }
+        }
+      }
+    },
+    "Viewed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Просмотрено"
+          }
+        }
+      }
+    },
+    "iOS scored these camera photos low for sharpness or light. The score does not know which photos matter to you." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS дала этим снимкам низкую оценку за резкость или свет. Оценка не знает, какие фото вам дороги."
           }
         }
       }

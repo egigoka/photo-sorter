@@ -184,7 +184,9 @@ private struct ScanPile: View {
             for: asset, pixelSize: CGSize(width: pixels, height: pixels), contentMode: .aspectFill, network: false
         )
         var image: UIImage?
-        for await next in stream { image = next }
+        for await step in stream {
+            if case .image(let next) = step { image = next }
+        }
         return image
     }
 }

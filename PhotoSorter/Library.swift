@@ -69,7 +69,18 @@ final class Library {
     /// Confirmation of the last edit, shown as a short-lived banner.
     private(set) var toast: Toast?
 
+    /// Number of times that the results were forgotten. An open pile closes then: its photos are
+    /// sorted again.
+    private(set) var forgotten = 0
+    /// The photos that the viewer showed, each with the pile that it was in then. An eye marks
+    /// a photo on the sheet of that pile only.
+    private(set) var viewed: [String: Category] = [:]
+
     @ObservationIgnored private(set) var items: [String: Item] = [:]
+    /// True when the viewed photos changed since they were saved.
+    @ObservationIgnored private var unsavedViews = false
+    /// The eye marks that the last edit took off. Undo puts them back.
+    @ObservationIgnored private var viewsBeforeEdit: [String: Category] = [:]
     @ObservationIgnored private var task: Task<Void, Never>?
     /// Number of photos that a scan sorted since the results were saved.
     @ObservationIgnored private var unsaved = 0
@@ -82,6 +93,7 @@ final class Library {
     @ObservationIgnored private var undoAction: (() -> Void)?
 
     private static let storeURL = URL.applicationSupportDirectory.appending(path: "items-v2.json")
+    private static let viewedURL = URL.applicationSupportDirectory.appending(path: "viewed.json")
     private static let saveQueue = DispatchQueue(label: "me.egigoka.photosorter.save", qos: .userInitiated)
     /// Seconds after which a running scan saves its results again.
     private static let saveInterval = 5.0
@@ -107,6 +119,15 @@ final class Library {
                 }
             }
             recount()
+        }
+        if let data = try? Data(contentsOf: Self.viewedURL) {
+            if let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+                viewed = saved.compactMapValues(Category.init(rawValue:))
+            } else if let saved = try? JSONDecoder().decode([String].self, from: data) {
+                // An earlier version kept no pile. The photo counts as viewed in the pile it is in now.
+                viewed = saved.reduce(into: [:]) { result, id in result[id] = items[id]?.category }
+                unsavedViews = true
+            }
         }
     }
 
@@ -276,6 +297,7 @@ final class Library {
     private func forgetResults() {
         // Undo must not bring back a forgotten result.
         dismissToast()
+        forgotten += 1
         items = items.filter { $0.value.category == .ignored }
         recount()
         persist()
@@ -285,6 +307,12 @@ final class Library {
         // Drop results for photos that no longer exist.
         items = items.filter { present.contains($0.key) }
         recount()
+        let gone = viewed.keys.filter { !present.contains($0) }
+        if !gone.isEmpty {
+            for id in gone { viewed[id] = nil }
+            unsavedViews = true
+            saveViewed(inBackground: true)
+        }
         total = present.count
         done = present.count - pending
     }
@@ -347,6 +375,7 @@ final class Library {
         recount()
         persist()
         confirm(String(localized: "Moved \(ids.count) photos to \(category.title)"), before: before)
+        forgetViews(of: ids)
     }
 
     /// Keeps the photos out of every cleanup pile. A later scan does not sort them again.
@@ -363,6 +392,7 @@ final class Library {
         recount()
         persist()
         confirm(String(localized: "Ignored \(ids.count) photos"), before: before)
+        forgetViews(of: ids)
     }
 
     /// Returns ignored photos to the category they had before.
@@ -382,7 +412,21 @@ final class Library {
         recount()
         persist()
         confirm(String(localized: "Unignored \(ids.count) photos"), before: before)
+        forgetViews(of: ids)
         if unknown { startScan() }
+    }
+
+    /// Adds a photo to the favorites of the photo library, or takes it out. Returns true when done.
+    func setFavorite(_ asset: PHAsset, _ favorite: Bool) async -> Bool {
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest(for: asset).isFavorite = favorite
+            }
+            return true
+        } catch {
+            message = String(localized: "The photo could not be changed: \(error.localizedDescription)")
+            return false
+        }
     }
 
     /// Returns true when the photos were deleted.
@@ -436,6 +480,11 @@ final class Library {
         guard !beforeEdit.isEmpty else { return }
         let count = beforeEdit.count
         for (id, item) in beforeEdit { items[id] = item }
+        if !viewsBeforeEdit.isEmpty {
+            viewed.merge(viewsBeforeEdit) { _, before in before }
+            unsavedViews = true
+            saveViewed(inBackground: true)
+        }
         recount()
         persist()
         confirm(String(localized: "Put back \(count) photos"))
@@ -444,6 +493,7 @@ final class Library {
     func dismissToast() {
         toast = nil
         beforeEdit = [:]
+        viewsBeforeEdit = [:]
         undoAction = nil
     }
 
@@ -459,12 +509,75 @@ final class Library {
     private func confirm(_ text: String, before: [String: Item] = [:]) {
         toastCount += 1
         beforeEdit = before
+        viewsBeforeEdit = [:]
         undoAction = nil
         toast = Toast(id: toastCount, text: text, canUndo: !before.isEmpty)
     }
 
     private func snapshot(_ ids: [String]) -> [String: Item] {
         ids.reduce(into: [:]) { result, id in result[id] = items[id] }
+    }
+
+    // MARK: Viewed photos
+
+    /// Records that the viewer showed a photo in the pile that it is in now. The record stays when
+    /// the photos are sorted again, and shows when the photo is in the same pile again.
+    func markViewed(_ id: String) {
+        guard let pile = items[id]?.category, viewed[id] != pile else { return }
+        viewed[id] = pile
+        unsavedViews = true
+    }
+
+    /// True when the viewer showed the photo while it was in the pile.
+    func isViewed(_ id: String, in pile: Category) -> Bool { viewed[id] == pile }
+
+    /// Takes the eye off photos that an edit moved to another pile. Undo of the edit puts it back.
+    /// Call this after the banner of the edit shows.
+    private func forgetViews(of ids: [String]) {
+        var taken: [String: Category] = [:]
+        for id in ids {
+            guard let pile = viewed[id], items[id]?.category != pile else { continue }
+            taken[id] = pile
+        }
+        guard !taken.isEmpty else { return }
+        for id in taken.keys { viewed[id] = nil }
+        viewsBeforeEdit = taken
+        unsavedViews = true
+        saveViewed(inBackground: true)
+    }
+
+    /// Takes the eye off the photos.
+    func resetViewed(_ ids: [String]) {
+        let reset = ids.reduce(into: [String: Category]()) { result, id in result[id] = viewed[id] }
+        guard !reset.isEmpty else { return }
+        for id in reset.keys { viewed[id] = nil }
+        unsavedViews = true
+        saveViewed(inBackground: true)
+        confirm(String(localized: "The viewed marks are reset")) { [weak self] in
+            guard let self else { return }
+            viewed.merge(reset) { now, _ in now }
+            unsavedViews = true
+            saveViewed(inBackground: true)
+        }
+    }
+
+    /// Saves the record of the viewed photos, when it changed. The viewer calls this when it closes,
+    /// and the app when it leaves the screen.
+    func saveViewed(inBackground: Bool = false) {
+        guard unsavedViews else { return }
+        unsavedViews = false
+        let ids = viewed.mapValues(\.rawValue)
+        let url = Self.viewedURL
+        // A failure loses eye marks only, so no alert shows.
+        let save: @Sendable () -> Void = {
+            try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+            try? JSONEncoder().encode(ids).write(to: url, options: .atomic)
+        }
+        if inBackground {
+            Self.saveQueue.async(execute: save)
+        } else {
+            Self.saveQueue.sync(execute: save)
+        }
     }
 
     // MARK: Storage
@@ -498,5 +611,69 @@ final class Library {
         } else if let failure = Self.saveQueue.sync(execute: save) {
             message = failure
         }
+    }
+}
+
+/// A place in a pile: the photo that the viewer showed, and how far the sheet was scrolled.
+struct LastPlace {
+    var photo: String?
+    var offset: Double?
+}
+
+/// What the app showed when it was closed. The next launch shows the same pile and photo.
+/// Kept in the user defaults: iOS drops the saved state of a scene when the user closes the app
+/// in the app switcher.
+@MainActor
+enum LastView {
+    private static let pileKey = "last pile"
+    private static let photoKey = "last photo"
+    private static let offsetKey = "last offset"
+    private static let selectingKey = "last selecting"
+    /// A file: a selection can hold every photo of a large pile.
+    private static let markedURL = URL.applicationSupportDirectory.appending(path: "marked.json")
+
+    /// The selection that is in the file. Nil when the file was not written since launch.
+    private static var written: Set<String>?
+
+    /// The photos that were selected in the pile, or marked to delete in the viewer.
+    static var marked: [String] {
+        guard let data = try? Data(contentsOf: markedURL) else { return [] }
+        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    }
+
+    /// Saves the selected photos, when they changed.
+    static func save(marked: Set<String>) {
+        guard marked != written else { return }
+        written = marked
+        guard !marked.isEmpty else {
+            try? FileManager.default.removeItem(at: markedURL)
+            return
+        }
+        try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(Array(marked)).write(to: markedURL, options: .atomic)
+    }
+
+    /// True when the pile was in selection mode.
+    static var selecting: Bool {
+        get { UserDefaults.standard.bool(forKey: selectingKey) }
+        set { UserDefaults.standard.set(newValue, forKey: selectingKey) }
+    }
+
+    /// The pile that was open. Nil for the table.
+    static var pile: Category? {
+        get { UserDefaults.standard.string(forKey: pileKey).flatMap(Category.init(rawValue:)) }
+        set { UserDefaults.standard.set(newValue?.rawValue, forKey: pileKey) }
+    }
+
+    /// The photo that the viewer showed. Nil when the viewer was closed.
+    static var photo: String? {
+        get { UserDefaults.standard.string(forKey: photoKey) }
+        set { UserDefaults.standard.set(newValue, forKey: photoKey) }
+    }
+
+    /// Distance that the sheet of the pile was scrolled from its start.
+    static var offset: Double? {
+        get { UserDefaults.standard.object(forKey: offsetKey) as? Double }
+        set { UserDefaults.standard.set(newValue, forKey: offsetKey) }
     }
 }

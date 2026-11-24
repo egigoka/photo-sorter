@@ -1,3 +1,4 @@
+import CoreLocation
 import Photos
 import SwiftUI
 import UIKit
@@ -8,6 +9,9 @@ struct PhotoViewer: View {
     let assets: [PHAsset]
     /// The photo shown first.
     let start: String
+    /// The frames of the photos on the sheet. The viewer opens from the frame of its photo, and
+    /// closes into the frame of the photo that it shows then.
+    let frames: Namespace.ID
     /// Photos marked to delete. The grid deletes them together when the viewer closes,
     /// so iOS asks one time and not for each photo.
     @Binding var marked: Set<String>
@@ -15,6 +19,8 @@ struct PhotoViewer: View {
     let removed: ([String]) -> Void
     /// Makes the grid read the photos of the category again.
     let reload: () async -> Void
+    /// Gets the photo that the viewer came to rest on.
+    let rested: (String) -> Void
 
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
@@ -38,17 +44,43 @@ struct PhotoViewer: View {
     @State private var span = Span()
     /// The photo to keep in view while the viewer changes its width.
     @State private var held: String?
+    /// The place where a photo was taken, and the photo that it belongs to.
+    @State private var place: (id: String, name: String)?
+    /// Whether a photo is a favorite, as the photo library says now and as the heart set it.
+    /// The photos of the list keep what was true when they were read.
+    @State private var favorites: [String: Bool] = [:]
+    /// Number of taps on the heart. A tap gives a touch signal; a swipe to another photo does not.
+    @State private var heartTaps = 0
+    /// The list of photos, read one time. Not observed: it only keeps what `assets` holds.
+    @State private var roll = Roll()
 
-    private var shownIndex: Int? {
+    /// The photo that the scroll rests on. It can be a photo that left the list.
+    private var shownID: String? {
         // The scroll position is not correct while the width changes.
-        let id = held ?? position.viewID(type: String.self)
-        return assets.firstIndex { $0.localIdentifier == id }
+        held ?? position.viewID(type: String.self)
+    }
+
+    private var shownIndex: Int? { index(of: shownID) }
+
+    /// The index of a photo in the list. Nil for a photo that is not in the list.
+    private func index(of id: String?) -> Int? {
+        id.flatMap { roll.read(assets).order[$0] }
     }
 
     private var shown: PHAsset? { shownIndex.map { assets[$0] } }
 
     private var shownIsMarked: Bool {
         shown.map { marked.contains($0.localIdentifier) } ?? false
+    }
+
+    private var shownIsFavorite: Bool {
+        shown.map { favorites[$0.localIdentifier] ?? $0.isFavorite } ?? false
+    }
+
+    /// The place of the shown photo. Nil until the name arrives, and for a photo with no location.
+    private var shownPlace: String? {
+        guard let place, place.id == shown?.localIdentifier else { return nil }
+        return place.name
     }
 
     var body: some View {
@@ -58,11 +90,12 @@ struct PhotoViewer: View {
             // makes narrower. Each page keeps its photo in the safe area.
             let sides = proxy.safeAreaInsets
             let width = proxy.size.width + sides.leading + sides.trailing
+            let shownID = shownID
             ScrollViewReader { reader in
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 0) {
-                        ForEach(assets, id: \.localIdentifier) { asset in
-                            ZoomablePhoto(asset: asset, active: asset.localIdentifier == shown?.localIdentifier) { dismiss() }
+                        ForEach(roll.read(assets).pages) { page in
+                            ZoomablePhoto(asset: page.asset, active: page.id == shownID) { dismiss() }
                                 // A photo does not lie across a display that is bent.
                                 .besideFold(span)
                                 .padding(.leading, sides.leading)
@@ -95,11 +128,11 @@ struct PhotoViewer: View {
                     self.held = nil
                 }
                 // Scrolling before the page is gone lands on the wrong photo, so wait for the new list.
-                .onChange(of: assets.map(\.localIdentifier)) { _, ids in
+                .onChange(of: assets) {
                     if let next {
                         position.scrollTo(id: next, anchor: .leading)
                         self.next = nil
-                    } else if let taken, ids.contains(taken) {
+                    } else if let taken, index(of: taken) != nil {
                         position.scrollTo(id: taken, anchor: .leading)
                         self.taken = nil
                     }
@@ -107,10 +140,7 @@ struct PhotoViewer: View {
                 .onChange(of: position.viewID(type: String.self)) { old, new in
                     // Only a move between two photos of the list sets the direction. A photo that was
                     // taken out is not in the list.
-                    guard held == nil,
-                          let from = assets.firstIndex(where: { $0.localIdentifier == old }),
-                          let to = assets.firstIndex(where: { $0.localIdentifier == new }),
-                          from != to
+                    guard held == nil, let from = index(of: old), let to = index(of: new), from != to
                     else { return }
                     backward = to < from
                 }
@@ -132,6 +162,10 @@ struct PhotoViewer: View {
         }
         .onSpanChange(horizontalFold: true) { span = $0 }
         .background(Color.table)
+        .onDisappear { library.saveViewed(inBackground: true) }
+        // The viewer saves its marks itself: the pile is under the viewer and gets no notice there.
+        .onAppear { LastView.selecting = false }
+        .onChange(of: marked) { _, marked in LastView.save(marked: marked) }
         // The grid is covered and does not reload by itself. Undo can put a photo back in the category.
         .task(id: library.scanning ? nil : library.count(in: category)) { await reload() }
         // Photos near the shown photo are loaded ahead, so a swipe lands on a sharp picture.
@@ -140,13 +174,41 @@ struct PhotoViewer: View {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let index = shownIndex else { return }
             ViewerPictures.prepare(nearby(index))
+            let id = assets[index].localIdentifier
+            library.markViewed(id)
+            rested(id)
         }
+        // The name of the place comes from the network, so a fast run of swipes does not ask for each photo.
+        .task(id: shown?.localIdentifier) {
+            guard let asset = shown, let location = asset.location else { return }
+            let id = asset.localIdentifier
+            if let name = Places.known(location) {
+                place = (id, name)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let name = await Places.name(of: location), !Task.isCancelled else { return }
+            place = (id, name)
+        }
+        // The Photos app can change the favorite after the list was read.
+        .task(id: shown?.localIdentifier) {
+            guard let id = shown?.localIdentifier else { return }
+            let fresh = await Task.detached {
+                PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject?.isFavorite
+            }.value
+            if let fresh, !Task.isCancelled { favorites[id] = fresh }
+        }
+        .sensoryFeedback(.selection, trigger: heartTaps)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 2) {
-                // The line keeps its height, so the photo does not move when the mark changes.
+                // Each line keeps its height, so the photo does not move when the mark or the place changes.
                 Text(shownIsMarked ? "Marked to delete" : " ")
                     .fontWeight(.semibold)
                     .foregroundStyle(Color.chinaRed)
+                Text(shownPlace ?? " ")
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
                 Text(shown?.creationDate?.formatted(date: .long, time: .shortened) ?? " ")
                     .foregroundStyle(.secondary)
             }
@@ -165,6 +227,12 @@ struct PhotoViewer: View {
                         .fontWeight(.semibold)
                         .tint(.chinaRed)
                         .accessibilityHint("Shows the photos marked to delete")
+                }
+            }
+            // In the top bar: the bottom bar has no room for one more action on a narrow phone.
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(shownIsFavorite ? "Unfavorite" : "Favorite", systemImage: shownIsFavorite ? "heart.fill" : "heart") {
+                    toggleFavorite()
                 }
             }
             ToolbarItemGroup(placement: .bottomBar) {
@@ -230,6 +298,8 @@ struct PhotoViewer: View {
                 reviewing = false
             }
         }
+        // Last, so the transition is on the whole viewer, with its bars.
+        .navigationTransition(.zoom(sourceID: shownID ?? start, in: frames))
     }
 
     /// The photos around a photo, nearest first. At the same distance, the photo on the side that
@@ -257,6 +327,19 @@ struct PhotoViewer: View {
         }
     }
 
+    /// Adds the shown photo to the favorites of the photo library, or takes it out.
+    private func toggleFavorite() {
+        guard let asset = shown else { return }
+        let id = asset.localIdentifier
+        let favorite = !shownIsFavorite
+        // The heart changes at once. It changes back when the photo library refuses.
+        favorites[id] = favorite
+        heartTaps += 1
+        Task {
+            if await !library.setFavorite(asset, favorite) { favorites[id] = !favorite }
+        }
+    }
+
     /// Marks the shown photo to delete and moves on, in the direction of the last swipe.
     private func mark() {
         guard let index = shownIndex else { return }
@@ -278,8 +361,7 @@ struct PhotoViewer: View {
     /// Drops a photo that left this category and shows its neighbor, on the side that the last
     /// swipe went to.
     private func takeOut(_ id: String) {
-        let index = assets.firstIndex { $0.localIdentifier == id }
-        let neighbor = index.flatMap { index in
+        let neighbor = index(of: id).flatMap { index in
             let after = index + 1 < assets.count ? assets[index + 1] : nil
             let before = index > 0 ? assets[index - 1] : nil
             return backward ? before ?? after : after ?? before
@@ -288,6 +370,61 @@ struct PhotoViewer: View {
         taken = id
         removed([id])
         if neighbor == nil { dismiss() }
+    }
+}
+
+/// The photos of the viewer, with the identifier of each photo and its index in the list.
+/// A photo is slow to give its identifier. A long list that is read on each redraw makes a swipe
+/// stutter, so the list is read one time, and again only when it changes.
+private final class Roll {
+    struct Page: Identifiable {
+        let id: String
+        let asset: PHAsset
+    }
+
+    private var source: [PHAsset] = []
+    private(set) var pages: [Page] = []
+    /// The index of each photo in the list.
+    private(set) var order: [String: Int] = [:]
+
+    /// Reads the list, unless it is the list that was read last. The same list compares in one step.
+    func read(_ assets: [PHAsset]) -> Roll {
+        guard assets != source else { return self }
+        source = assets
+        pages = assets.map { Page(id: $0.localIdentifier, asset: $0) }
+        order = Dictionary(pages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return self
+    }
+}
+
+/// Names of the places where photos were taken, such as "Reykjavík — Miðborg".
+/// The geocoder of iOS makes a name from the coordinates. It needs the network.
+@MainActor
+private enum Places {
+    private static var names: [String: String] = [:]
+
+    /// Photos taken within about 100 m of each other share one name.
+    private static func key(_ location: CLLocation) -> String {
+        String(format: "%.3f,%.3f", location.coordinate.latitude, location.coordinate.longitude)
+    }
+
+    /// The name of a place that was asked for before.
+    static func known(_ location: CLLocation) -> String? { names[key(location)] }
+
+    /// Returns nil when there is no network or the geocoder has no name for the place.
+    static func name(of location: CLLocation) async -> String? {
+        if let name = known(location) { return name }
+        let marks = try? await CLGeocoder().reverseGeocodeLocation(location, preferredLocale: .current)
+        guard let mark = marks?.first else { return nil }
+        var parts: [String] = []
+        for part in [mark.locality ?? mark.administrativeArea, mark.subLocality] {
+            if let part, !parts.contains(part) { parts.append(part) }
+        }
+        let name = parts.isEmpty
+            ? mark.name ?? mark.inlandWater ?? mark.ocean ?? mark.country
+            : parts.joined(separator: " — ")
+        if let name { names[key(location)] = name }
+        return name
     }
 }
 
@@ -302,6 +439,8 @@ private struct ZoomablePhoto: View {
     /// The setting "Auto-Play Animated Images" of iOS.
     @Environment(\.accessibilityPlayAnimatedImages) private var playsAnimations
     @State private var image: UIImage?
+    /// The share of the photo that has come from iCloud. Nil when no download runs.
+    @State private var download: Double?
     /// The file of an animated image, such as a GIF. It plays while the photo is the shown photo.
     @State private var animation: AnimatedPicture?
     /// Distance that a drag down has pulled the photo.
@@ -321,13 +460,29 @@ private struct ZoomablePhoto: View {
             .scaleEffect(1 - min(pull, 400) / 400 * 0.2)
             .offset(y: pull)
             .overlay {
-                if image == nil { ProgressView() }
+                // In the middle: the bars of the viewer cover the edges. The picture under the ring
+                // is the small stand-in, so the ring hides nothing sharp.
+                if let download {
+                    DownloadRing(share: download, side: 44)
+                        .transition(.opacity)
+                } else if image == nil {
+                    ProgressView()
+                }
             }
+            .animation(.easeOut(duration: 0.2), value: download == nil)
             .accessibilityElement()
             .accessibilityLabel(asset.spokenName)
+            .accessibilityValue(download == nil ? Text(verbatim: "") : Text("Loading from iCloud"))
             .accessibilityAddTraits(.isImage)
             .task(id: asset.localIdentifier) {
-                for await next in ViewerPictures.images(for: asset) { image = next }
+                for await step in ViewerPictures.images(for: asset) {
+                    switch step {
+                    case .image(let next): image = next
+                    case .download(let share): download = share
+                    case .inCloud: break
+                    }
+                }
+                download = nil
             }
             // Only the shown photo reads its file: a GIF can be large.
             .task(id: active && playsAnimations) {

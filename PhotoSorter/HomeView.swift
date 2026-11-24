@@ -17,7 +17,8 @@ struct HomeView: View {
     @Environment(Library.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.tableIsWide) private var wide
-    @State private var path: [PileRoute] = []
+    /// Starts with the pile that was open when the app was closed.
+    @State private var path = LastView.pile.map { [PileRoute(category: $0, peek: [], origin: nil)] } ?? []
     /// The pile that is opening. Everything else on the table fades out around it.
     @State private var opening: Category?
     @State private var span = Span()
@@ -72,6 +73,16 @@ struct HomeView: View {
             }
         }
         .sensoryFeedback(trigger: library.finished) { _, finished in finished ? .success : nil }
+        .onChange(of: path) { _, path in
+            LastView.pile = path.first?.category
+            guard path.isEmpty else { return }
+            LastView.photo = nil
+            LastView.offset = nil
+            LastView.save(marked: [])
+            LastView.selecting = false
+        }
+        // The photos of an open pile are sorted again, so the pile closes.
+        .onChange(of: library.forgotten) { path = [] }
     }
 
     /// The piles, in their groups.
@@ -215,7 +226,7 @@ struct PileGroup: Identifiable {
         PileGroup(
             title: String(localized: "Check first"),
             mark: .waxYellow,
-            note: String(localized: "The model saw a photograph, but it carries no camera data. Some may be your own."),
+            note: String(localized: "Photographs that may still matter to you. Look through a pile before you delete from it."),
             categories: Category.uncertain
         ),
         PileGroup(title: String(localized: "Keep"), mark: .primary.opacity(0.28), note: nil, categories: Category.keep),

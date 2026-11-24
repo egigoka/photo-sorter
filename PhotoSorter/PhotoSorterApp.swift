@@ -66,6 +66,7 @@ struct RootView: View {
             } else {
                 // The app can be closed from here. A running scan saves what it has.
                 library.saveProgress()
+                library.saveViewed()
             }
         }
     }

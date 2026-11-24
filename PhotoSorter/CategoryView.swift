@@ -11,6 +11,7 @@ struct CategoryView: View {
     @Environment(Library.self) private var library
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.toolbarIsVertical) private var toolbarIsVertical
+    @Environment(\.scenePhase) private var scenePhase
     @State private var assets: [PHAsset]
     @State private var selection: Set<String> = []
     @State private var loaded = false
@@ -32,6 +33,15 @@ struct CategoryView: View {
     @State private var sweep = Sweep()
     /// Moves the sheet when a swipe reaches its top or bottom edge.
     @State private var position = ScrollPosition()
+    /// The photo that the viewer rests on. The sheet moves to it under the viewer, so the viewer
+    /// can close into the frame of that photo.
+    @State private var resting: String?
+    /// True when the pile showed what the app showed when it was closed. That happens one time.
+    @State private var resumed = false
+    /// What the pile must show again, until the sheet is ready to show it.
+    @State private var owed: LastPlace?
+    /// The frames of the photos, for the viewer to open from and to close into.
+    @Namespace private var frames
 
     /// Smallest side of a frame. A wide sheet has larger frames, not only more of them.
     private var frameSide: CGFloat { widthClass == .regular ? 140 : 100 }
@@ -82,6 +92,7 @@ struct CategoryView: View {
                 let ranks = Dictionary(
                     uniqueKeysWithValues: assets.prefix(Self.ranked).enumerated().map { ($1.localIdentifier, $0) }
                 )
+                ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         CategoryHeader(category: category, count: loaded ? assets.count : library.count(in: category))
@@ -105,6 +116,10 @@ struct CategoryView: View {
                     .coordinateSpace(.named(Self.sheetSpace))
                 }
                 .scrollPosition($position)
+                // Saved when the sheet comes to rest: the app can be closed with no notice.
+                .onScrollPhaseChange { _, phase in
+                    if phase == .idle { savePlace() }
+                }
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     geometry.contentOffset.y + geometry.contentInsets.top > 44
                 } action: { _, passed in
@@ -112,9 +127,20 @@ struct CategoryView: View {
                 }
                 .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, geometry in
                     sweep.scroll = geometry
+                    // The sheet has its size now, so it can scroll to where it was.
+                    if loaded, let place = owed {
+                        owed = nil
+                        resume(place)
+                    }
                 }
                 // In selection mode a sideways swipe selects the photos that it crosses.
                 .gesture(SidewaysPan(enabled: selecting, began: sweepBegan, moved: sweepMoved, ended: sweep.end))
+                .onChange(of: resting) { _, id in
+                    // A photo that is in view keeps its place.
+                    guard let id, !inView(id) else { return }
+                    reader.scrollTo(id, anchor: .center)
+                }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -153,6 +179,7 @@ struct CategoryView: View {
                 } else {
                     Button("Select") { selecting = true }
                         .disabled(assets.isEmpty)
+                    PileMenu(assets: assets, pile: category)
                 }
             }
             if selecting {
@@ -192,17 +219,36 @@ struct CategoryView: View {
         // The bar holds Done, so it stays in view while photos are selected.
         .navigationBarStays(selecting)
         .navigationDestination(item: $viewing) { start in
-            PhotoViewer(category: category, assets: assets, start: start, marked: $selection) {
+            PhotoViewer(category: category, assets: assets, start: start, frames: frames, marked: $selection) {
                 remove($0)
             } reload: {
                 await reload()
+            } rested: {
+                resting = $0
+                LastView.photo = $0
             }
         }
+        // The app can be closed from here. The next launch shows the same part of the sheet, with
+        // the same photos selected.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { savePlace() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            savePlace()
+        }
         .onChange(of: viewing) { _, shown in
+            LastView.photo = shown
             // The viewer only marks photos. They are deleted together here, so iOS asks one time.
             if shown == nil, !selecting, !selection.isEmpty { deleteMarked() }
         }
         .sensoryFeedback(.selection, trigger: selection)
+        .onChange(of: selecting) { savePlace() }
+        // A swipe changes the selection many times. It is saved when the swipe rests.
+        .task(id: selection) {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            savePlace()
+        }
         .task(id: reloadKey) { await reload() }
     }
 
@@ -221,6 +267,7 @@ struct CategoryView: View {
             if selecting { toggle(id) } else { viewing = id }
         } label: {
             ThumbnailView(asset: asset, selected: selected, side: frameSide)
+                .matchedTransitionSource(id: id, in: frames)
                 .overlay {
                     if flies { PrintEdge().opacity(lying ? 1 : 0) }
                 }
@@ -234,6 +281,7 @@ struct CategoryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(asset.spokenName)
+        .modifier(ViewedMark(id: id, pile: category))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(selecting ? Text(verbatim: "") : Text("Opens the photo"))
         .contextMenu {
@@ -289,6 +337,14 @@ struct CategoryView: View {
         .zIndex(rank < top ? Double(top - rank) : 0)
         .animation(.spring(duration: Self.flight, bounce: 0.1), value: lying)
         .animation(.easeOut(duration: 0.2).delay(Double(rank - top) * 0.005), value: waiting)
+    }
+
+    /// True when the whole frame of a photo shows between the bars.
+    private func inView(_ id: String) -> Bool {
+        guard sweep.inView.contains(id), let frame = sweep.frames[id], let scroll = sweep.scroll else { return false }
+        let top = scroll.contentOffset.y + scroll.contentInsets.top
+        let bottom = scroll.contentOffset.y + scroll.containerSize.height - scroll.contentInsets.bottom
+        return frame.minY >= top && frame.maxY <= bottom
     }
 
     /// At regular width the top bar has room for the count. A vertical bar takes no text,
@@ -409,6 +465,38 @@ struct CategoryView: View {
         }
     }
 
+    /// Shows what the app showed when it was closed: the photo in the viewer, or the same part
+    /// of the sheet. A pile that the user opens has nothing to show again.
+    /// Saves what the pile shows, for the next launch.
+    private func savePlace() {
+        // A pile that has not shown its saved state yet keeps what was saved before.
+        guard loaded, resumed else { return }
+        if owed == nil { LastView.offset = Double(sweep.scrolled) }
+        LastView.selecting = selecting
+        LastView.save(marked: selection)
+    }
+
+    /// The task is not part of the load of the pile: a scan that starts at launch stops that load
+    /// and starts it again, and the sheet must still scroll back.
+    private func resume(_ place: LastPlace) {
+        Task { @MainActor in
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                if let offset = place.offset { position.scrollTo(y: offset) }
+                if let photo = place.photo, assets.contains(where: { $0.localIdentifier == photo }) {
+                    viewing = photo
+                }
+            }
+            guard let offset = place.offset else { return }
+            // A sheet that was not laid out in full takes the scroll only in part. One more try.
+            try? await Task.sleep(for: .milliseconds(200))
+            if abs(Double(sweep.scrolled) - offset) > 2 {
+                withTransaction(instant) { position.scrollTo(y: offset) }
+            }
+        }
+    }
+
     private func reload() async {
         var landing: ContinuousClock.Instant?
         if !spread {
@@ -425,6 +513,29 @@ struct CategoryView: View {
         assets = fetched
         selection.formIntersection(fetched.map(\.localIdentifier))
         loaded = true
+        if !resumed {
+            resumed = true
+            let place = LastPlace(photo: LastView.photo, offset: LastView.offset)
+            let marked = Set(LastView.marked).intersection(fetched.map(\.localIdentifier))
+            if !marked.isEmpty || LastView.selecting {
+                selection = marked
+                // Marks from the viewer are deleted when the viewer closes. Without the viewer,
+                // the decision is made in the grid.
+                let viewerOpens = place.photo.map { photo in fetched.contains { $0.localIdentifier == photo } } ?? false
+                selecting = LastView.selecting || (!marked.isEmpty && !viewerOpens)
+            }
+            if !fetched.isEmpty, place.photo != nil || place.offset != nil {
+                owed = place
+                // The sheet scrolls back when it reports its size. If it reported it before, this
+                // does it.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard let place = owed else { return }
+                    owed = nil
+                    resume(place)
+                }
+            }
+        }
         guard !dealt else { return }
         // The photos under the top prints need one frame on the pile too.
         try? await Task.sleep(for: .milliseconds(34))
@@ -475,6 +586,52 @@ private struct CategoryHeader: View {
                 .frame(maxWidth: 560, alignment: .leading)
                 .background(Color.sleeve, in: .rect(cornerRadius: 8, style: .continuous))
             }
+        }
+    }
+}
+
+/// An eye on a photo that the viewer showed before in this pile. It reads the viewed photos by
+/// itself, so a newly viewed photo redraws the eyes and not the sheet.
+private struct ViewedMark: ViewModifier {
+    let id: String
+    let pile: Category
+
+    @Environment(Library.self) private var library
+
+    func body(content: Content) -> some View {
+        let viewed = library.isViewed(id, in: pile)
+        content
+            .overlay(alignment: .bottomTrailing) {
+                if viewed {
+                    Image(systemName: "eye.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        // Dark under the eye, so it reads on a light photo too.
+                        .background(.black.opacity(0.45), in: .capsule)
+                        .padding(5)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityValue(viewed ? Text("Viewed") : Text(verbatim: ""))
+    }
+}
+
+/// The menu of the pile. It reads the viewed photos by itself, like the eyes.
+private struct PileMenu: View {
+    let assets: [PHAsset]
+    let pile: Category
+
+    @Environment(Library.self) private var library
+
+    var body: some View {
+        Menu("More", systemImage: "ellipsis.circle") {
+            Button("Reset viewed photos", systemImage: "eye.slash") {
+                library.resetViewed(assets.map(\.localIdentifier))
+            }
+            .disabled(!assets.contains { library.isViewed($0.localIdentifier, in: pile) })
         }
     }
 }

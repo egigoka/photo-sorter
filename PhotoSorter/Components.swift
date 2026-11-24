@@ -7,7 +7,7 @@ extension Category {
     /// No model saw a real photo.
     static let cleanup: [Category] = [.screenshot, .meme, .graphic, .document, .misc]
     /// May hold real photos.
-    static let uncertain: [Category] = [.saved]
+    static let uncertain: [Category] = [.saved, .unclear]
     static let keep: [Category] = [.camera, .ignored]
 
     /// Pencil color of the group that the category belongs to.
@@ -26,6 +26,7 @@ extension Category {
     var caution: String? {
         switch self {
         case .saved: String(localized: "These look like photographs but carry no camera data. Some may be your own photos.")
+        case .unclear: String(localized: "iOS scored these camera photos low for sharpness or light. The score does not know which photos matter to you.")
         default: nil
         }
     }
@@ -82,22 +83,39 @@ extension PHImageRequestOptions {
     }
 }
 
+/// A step in the load of a picture.
+enum PictureLoad {
+    /// A picture: a quick low-quality one first when one exists, then the final one.
+    case image(UIImage)
+    /// The share of the photo that has come from iCloud, from 0 to 1.
+    case download(Double)
+    /// No final picture: the photo is in iCloud, and the request may not download it.
+    case inCloud
+}
+
 extension PHImageManager {
     /// Starts the image requests one after the other, away from the main thread. A request can wait
     /// for the photo library, for example after a large delete, and the screen must not wait with it.
     fileprivate static let requests = DispatchQueue(label: "me.egigoka.photosorter.image-requests", qos: .userInitiated)
 
-    /// Delivers a quick low-quality image first when one exists, then the final image.
-    func images(for asset: PHAsset, pixelSize: CGSize, contentMode: PHImageContentMode, network: Bool) -> AsyncStream<UIImage> {
+    /// Delivers a quick low-quality image first when one exists, then the final image. For a photo
+    /// that comes from iCloud, it reports how much has come.
+    func images(for asset: PHAsset, pixelSize: CGSize, contentMode: PHImageContentMode, network: Bool) -> AsyncStream<PictureLoad> {
         AsyncStream { continuation in
             let request = RequestBox(manager: self)
             Self.requests.async {
                 guard !request.isCancelled else { return }
                 let options = PHImageRequestOptions.opportunistic(network: network)
+                // iOS calls this only for a photo that it downloads.
+                if network { options.progressHandler = { share, _, _, _ in continuation.yield(.download(share)) } }
                 request.set(self.requestImage(for: asset, targetSize: pixelSize, contentMode: contentMode, options: options) { image, info in
-                    if let image { continuation.yield(image) }
+                    if let image { continuation.yield(.image(image)) }
                     let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                    if !degraded { continuation.finish() }
+                    guard !degraded else { return }
+                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let inCloud = (info?[PHImageResultIsInCloudKey] as? Bool) ?? false
+                    if !network, !cancelled, image == nil || inCloud { continuation.yield(.inCloud) }
+                    continuation.finish()
                 })
             }
             continuation.onTermination = { _ in request.cancel() }
@@ -141,8 +159,29 @@ enum ViewerPictures {
     /// Prepared photos. The photo that is let go first is at the start.
     private static var prepared: [PHAsset] = []
 
-    static func images(for asset: PHAsset) -> AsyncStream<UIImage> {
-        manager.images(for: asset, pixelSize: pixelSize, contentMode: .aspectFit, network: true)
+    /// Delivers the picture of a photo. A photo that is in iCloud is downloaded, and the share that
+    /// has come is reported.
+    static func images(for asset: PHAsset) -> AsyncStream<PictureLoad> {
+        AsyncStream { continuation in
+            let task = Task { @MainActor in
+                // First the prepared picture. This request downloads nothing.
+                var inCloud = false
+                for await step in manager.images(for: asset, pixelSize: pixelSize, contentMode: .aspectFit, network: false) {
+                    if case .inCloud = step { inCloud = true } else { continuation.yield(step) }
+                }
+                if inCloud, !Task.isCancelled {
+                    // The download is a request of its own. A request that shares its download with
+                    // the prepared pictures gets no report of the progress.
+                    continuation.yield(.download(0))
+                    let download = PHImageManager.default().images(
+                        for: asset, pixelSize: pixelSize, contentMode: .aspectFit, network: true
+                    )
+                    for await step in download { continuation.yield(step) }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     /// The file of an animated image, for the viewer to play. A file that is in iCloud is downloaded.
@@ -166,7 +205,7 @@ enum ViewerPictures {
     }
 
     /// Loads the large pictures of photos before the viewer asks for them, the first photo first.
-    /// A photo that is in iCloud is downloaded.
+    /// A photo that is in iCloud is not downloaded here: the viewer downloads it, and shows the progress.
     static func prepare(_ assets: [PHAsset]) {
         let known = Set(prepared.map(\.localIdentifier))
         let new = assets.filter { !known.contains($0.localIdentifier) }
@@ -182,7 +221,7 @@ enum ViewerPictures {
         // Like an image request, these calls can wait for the photo library.
         PHImageManager.requests.async {
             // The same size and options as the viewer asks for. Otherwise it loads a prepared picture again.
-            let options = PHImageRequestOptions.opportunistic(network: true)
+            let options = PHImageRequestOptions.opportunistic(network: false)
             if !new.isEmpty {
                 manager.startCachingImages(for: new, targetSize: size, contentMode: .aspectFit, options: options)
             }
@@ -245,6 +284,8 @@ struct ThumbnailView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
+    /// The share of the photo that has come from iCloud. Nil when no download runs.
+    @State private var download: Double?
 
     init(asset: PHAsset, selected: Bool, side: CGFloat = 100) {
         self.asset = asset
@@ -265,6 +306,14 @@ struct ThumbnailView: View {
                 }
             }
             .clipped()
+            .overlay(alignment: .bottomLeading) {
+                if let download {
+                    DownloadRing(share: download, side: 18)
+                        .padding(5)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: download == nil)
             .overlay {
                 PencilMark(seed: asset.localIdentifier.stableSeed, drawn: selected ? 1 : 0)
                     .padding(9)
@@ -274,11 +323,47 @@ struct ThumbnailView: View {
             .task(id: asset.localIdentifier) {
                 // A frame grows to about a third more than its smallest side before one more fits in the row.
                 let side = side * 1.3 * displayScale
+                // A photo that is in iCloud shows its small stand-in first, then the picture that comes.
                 let stream = PHImageManager.default().images(
-                    for: asset, pixelSize: CGSize(width: side, height: side), contentMode: .aspectFill, network: false
+                    for: asset, pixelSize: CGSize(width: side, height: side), contentMode: .aspectFill, network: true
                 )
-                for await next in stream { image = next }
+                for await step in stream {
+                    switch step {
+                    case .image(let next): image = next
+                    case .download(let share): download = share
+                    case .inCloud: break
+                    }
+                }
+                download = nil
             }
+    }
+}
+
+/// Shows how much of a photo has come from iCloud: a ring that closes, on a dark disk so that it
+/// reads on any photo.
+struct DownloadRing: View {
+    /// From 0 to 1.
+    let share: Double
+    /// Width and height of the disk.
+    var side: CGFloat = 26
+
+    var body: some View {
+        let line = side * 0.12
+        let ring = Circle().inset(by: side * 0.24)
+        Circle()
+            .fill(.black.opacity(0.45))
+            .overlay {
+                ring.stroke(.white.opacity(0.3), lineWidth: line)
+                // A short arc shows at the start, so the ring reads as progress from the first moment.
+                ring.trim(from: 0, to: min(max(share, 0.04), 1))
+                    .stroke(.white, style: StrokeStyle(lineWidth: line, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 0.2), value: share)
+            }
+            .frame(width: side, height: side)
+            .accessibilityElement()
+            .accessibilityLabel("Loading from iCloud")
+            .accessibilityValue(Text(min(max(share, 0), 1), format: .percent.precision(.fractionLength(0))))
     }
 }
 
@@ -329,7 +414,9 @@ struct PreviewView: View {
             .task {
                 let pixels = CGSize(width: size.width * displayScale, height: size.height * displayScale)
                 let stream = PHImageManager.default().images(for: asset, pixelSize: pixels, contentMode: .aspectFit, network: true)
-                for await next in stream { image = next }
+                for await step in stream {
+                    if case .image(let next) = step { image = next }
+                }
             }
     }
 }
@@ -381,7 +468,8 @@ struct PhotoPrint: View {
             let stream = PHImageManager.default().images(
                 for: asset, pixelSize: CGSize(width: pixels, height: pixels), contentMode: .aspectFill, network: false
             )
-            for await next in stream {
+            for await step in stream {
+                guard case .image(let next) = step else { continue }
                 image = next
                 LoadedPictures[asset.localIdentifier] = next
             }
